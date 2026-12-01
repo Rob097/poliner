@@ -4,6 +4,8 @@
 -- notifica parte alla prima esecuzione dopo il suo orario, una volta sola).
 -- Per cambiare solo la cadenza di un job esistente usa cron.alter_job, come la
 -- migration 20261201110000_cron_every_5_minutes.sql.
+-- timeout_milliseconds 20000: gli avvii a freddo superano i 5 s di default di
+-- pg_net (vedi 20261201120000_cron_notifications_timeout.sql).
 
 create extension if not exists pg_cron;
 create extension if not exists pg_net;
@@ -26,7 +28,8 @@ select cron.schedule(
         'Content-Type', 'application/json',
         'apikey', '__SERVICE_ROLE_KEY__'
       ),
-      body := '{}'::jsonb
+      body := '{}'::jsonb,
+      timeout_milliseconds := 20000
     );
   $$
 );
