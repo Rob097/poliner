@@ -740,8 +740,7 @@ async function sweepOrario(
     rowsOrEmpty<TrattamentoRow>(trattamentiRes, "trattamenti", stats),
   );
   const scortePer = groupByPollaio(rowsOrEmpty<ScortaRow>(scorteRes, "scorte_cibo", stats));
-  const animaliRows = rowsOrEmpty<AnimaleRow>(animaliRes, "animali", stats);
-  const animaliPer = groupByPollaio(animaliRows);
+  const animaliPer = groupByPollaio(rowsOrEmpty<AnimaleRow>(animaliRes, "animali", stats));
   const mutePer = groupByPollaio(rowsOrEmpty<MutaRow>(muteRes, "periodi_muta", stats));
   const sospFinitePer = groupByPollaio(
     rowsOrEmpty<SospensioneRow>(sospFiniteRes, "sospensioni_uova", stats),
@@ -749,8 +748,6 @@ async function sweepOrario(
   const sospAttivePer = groupByPollaio(
     rowsOrEmpty<Omit<SospensioneRow, "id" | "data_fine">>(sospAttiveRes, "sospensioni_uova", stats),
   );
-  const animaleNomeMap = new Map(animaliRows.map((a) => [a.id, a.nome]));
-
   const result: Candidata[] = [];
   for (const { p, admins } of pollai) {
     const add = (
@@ -759,6 +756,12 @@ async function sweepOrario(
       msg: Messaggio,
       opts?: { email?: boolean; sorgente?: Sorgente },
     ) => result.push(...perAdmin(admins, category, refId, msg, opts));
+
+    // Nomi solo delle galline di questo pollaio: animale_ids (sospensioni) e
+    // animale_id (mute) non garantiscono lo stesso pollaio, e un avviso non
+    // deve mai mostrare il nome di una gallina altrui.
+    const animaliPollaio = animaliPer.get(p.id) ?? [];
+    const animaleNomeMap = new Map(animaliPollaio.map((a) => [a.id, a.nome]));
 
     // ─── UOVA IN SCADENZA ───
     let uovaScadIn5 = 0;
@@ -862,7 +865,7 @@ async function sweepOrario(
     }
 
     // ─── FINE PRODUZIONE ───
-    for (const animale of animaliPer.get(p.id) ?? []) {
+    for (const animale of animaliPollaio) {
       const fineProduzioneMesi = trovaRazza(animale.razza_id)?.fineProduzioneMesi ?? 36;
       const etaMesi = getAgeInMonths(
         animale.data_nascita,
