@@ -86,9 +86,9 @@ export function ChatListClient({ conversations }: Props) {
           </div>
           <div className="font-semibold text-text mb-1">Nessuna conversazione</div>
           <div className="text-[13px] text-(--text-secondary)">
-            Tocca "Nuova conversazione" per iniziare. L'assistente conosce il tuo
+            Tocca &quot;Nuova conversazione&quot; per iniziare. L&apos;assistente conosce il tuo
             pollaio e può aiutarti con domande, dubbi sulle galline e funzioni
-            dell'app.
+            dell&apos;app.
           </div>
         </div>
       ) : (
