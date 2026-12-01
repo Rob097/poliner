@@ -1,7 +1,7 @@
 /**
  * Porta automatica: orari (ore italiane, "HH:MM") a cui apertura e chiusura
  * del pollaio vengono registrate da sole. La registrazione avviene nel DB
- * (funzione `registra_porte_automatiche`, chiamata ogni minuto da pg_cron) e
+ * (funzione `registra_porte_automatiche`, chiamata ogni 5 minuti da pg_cron) e
  * non sovrascrive mai un orario già presente: qui c'è solo la parte di
  * validazione e presentazione.
  */

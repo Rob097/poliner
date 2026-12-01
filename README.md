@@ -72,7 +72,9 @@ Progetto Supabase: `sispxufbdmetaszlhurk` (eu-west-1).
 
 ## Schedule cron
 
-`pg_cron` job `poliner-notifications` esegue ogni minuto. I promemoria vengono processati al minuto; le scansioni piu pesanti restano cadenzate internamente al minuto 05 ora Italia e il meteo parte all'orario configurato nelle impostazioni. La function `cron-notifications` gestisce promemoria, meteo, uova in scadenza, manutenzioni, trattamenti, scorte basse, fine produzione e muta lunga con dedup su `notifiche_inviate`.
+`pg_cron` job `poliner-notifications` esegue ogni 5 minuti (`*/5 * * * *`), come `poliner-porta-automatica`; `cleanup-cron-history` (03:17) tiene solo gli ultimi 2 giorni di `cron.job_run_details`. Vedi la migration `20261201110000_cron_every_5_minutes.sql`.
+
+La function `cron-notifications` gestisce promemoria, meteo, tramonto, uova in scadenza, manutenzioni, trattamenti, scorte basse, fine produzione, muta lunga e fine sospensione uova. Non dipende dalla cadenza: ogni notifica parte alla prima esecuzione dopo il suo orario (entro un limite di recupero: 12 ore per i promemoria, 2 ore per meteo e tramonto) e una volta sola, con dedup su `notifiche_inviate`. Le scansioni giornaliere girano alla prima esecuzione di ogni ora, qualunque sia il minuto (turno preso con `public.cron_claim_slot`). Le regole sono in `supabase/functions/cron-notifications/schedule.ts`, con i test (`npm test`).
 
 ## Fasi di sviluppo
 

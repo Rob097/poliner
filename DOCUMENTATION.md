@@ -121,7 +121,7 @@
 | Database | Supabase Postgres | Primary relational data store | Multi-tenant design with RLS on all public app tables |
 | Storage | Supabase Storage | Image storage for coop, chicken, egg, note, and maintenance media | Bucket is `poliner-media` and is public |
 | Edge Functions | Supabase Edge Functions (Deno) | Push sending, email sending, scheduled notification scans | `supabase/functions/send-push`, `send-email`, `cron-notifications` |
-| Scheduler | `pg_cron` + `pg_net` | Calls `cron-notifications` every minute | See `0005_pg_cron.sql` and `scripts/setup-pg-cron.sql` |
+| Scheduler | `pg_cron` + `pg_net` | Calls `cron-notifications` every 5 minutes | See `scripts/setup-pg-cron.sql` and `20261201110000_cron_every_5_minutes.sql`; the function is cadence-independent (`schedule.ts`) |
 | PWA layer | `@ducanh2912/next-pwa` + service workers | Install prompt, caching, offline fallback, push integration | Configured in `next.config.mjs`, custom worker code in `worker/index.js`, production builds currently run on webpack |
 | Deployment | `@opennextjs/cloudflare@1.19` + Wrangler 4.94 | Packages and deploys Next.js to Cloudflare Workers | `npm run deploy` wraps the OpenNext build/deploy commands |
 | Linting | ESLint 9 flat config | Static analysis | Root config lives in `eslint.config.mjs`; `npm run lint` runs `eslint .` |

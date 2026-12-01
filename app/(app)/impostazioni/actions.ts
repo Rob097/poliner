@@ -106,7 +106,7 @@ export async function aggiornaPollaio(input: {
 
 /**
  * Salva gli orari della porta automatica del pollaio attivo. Le registrazioni
- * le fa il DB ogni minuto (pg_cron) e valgono dal primo orario che arriva
+ * le fa il DB ogni 5 minuti (pg_cron) e valgono dal primo orario che arriva
  * dopo il salvataggio: nessuna registrazione retroattiva.
  */
 export async function aggiornaPortaAutomatica(input: PortaAutomatica): Promise<ActionResult> {
