@@ -16,6 +16,7 @@
     "cf-typegen": "wrangler types --env-interface CloudflareEnv cloudflare-env.d.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test supabase/functions/cron-notifications/schedule.test.ts",
+    "test:db": "bash scripts/test-db.sh",
     "supabase:types": "supabase gen types typescript --project-id sispxufbdmetaszlhurk --schema public > lib/supabase/database.types.ts"
   },
   "dependencies": {
