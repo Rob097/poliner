@@ -1,14 +1,35 @@
 // Cron Edge Function: scansiona promemoria, meteo, tramonto, uova in scadenza,
 // manutenzione, trattamenti, scorte basse, fine sospensione uova — invia
 // notifiche push e/o email secondo le preferenze.
-// Schedulare via pg_cron (vedi migration 0005_pg_cron).
+// Schedulata via pg_cron ogni 5 minuti (vedi scripts/setup-pg-cron.sql e la
+// migration 20261201110000_cron_every_5_minutes).
 //
-// Multi-tenancy: per ogni pollaio recupera tutti gli admin via
-// pollaio_members e dispatcha la notifica a ognuno (con dedup per user).
+// Indipendente dalla cadenza (regole in ./schedule.ts): una notifica parte alla
+// prima esecuzione dopo il suo orario, entro un limite di recupero (dopo un
+// fermo lungo niente raffica di avvisi vecchi), e una volta sola grazie al
+// dedup su notifiche_inviate. Lo sweep "orario" parte alla prima esecuzione di
+// ogni ora: il turno si prende in modo atomico con public.cron_claim_slot.
+//
+// Log: ogni chiamata REST finisce nei log di Supabase (Log Ingestion), quindi i
+// dati di tutti i pollai si leggono con poche query accorpate.
+//
+// Multi-tenancy: la notifica di un pollaio va a tutti i suoi admin (dedup per
+// utente).
 
 import { createClient, type SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import webpush from "npm:web-push@3.6.7";
 import { trovaRazza } from "../../../lib/data/razze.ts";
+import {
+  dedupKey,
+  hourSlot,
+  isDailyTimeDue,
+  ITALY_TIME_ZONE,
+  italyClock,
+  type ItalyClock,
+  pickUnsent,
+  reminderRefId,
+  reminderWindow,
+} from "./schedule.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SERVICE_ROLE = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -23,8 +44,8 @@ const RESEND_API_KEY = Deno.env.get("RESEND_API_KEY");
 const RESEND_FROM = Deno.env.get("RESEND_FROM") ?? "Poliner <info@rdlabs.digital>";
 const ACCEPTED_FUNCTION_KEYS = [...new Set([...SECRET_KEYS, SERVICE_ROLE].filter(Boolean))];
 const OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast";
-const ITALY_TIME_ZONE = "Europe/Rome";
-const HOURLY_SWEEP_MINUTE = "05";
+const FETCH_TIMEOUT_MS = 8000;
+const DAY_MS = 86400000;
 const FINE_PRODUZIONE_WARNING_DAYS = 30;
 const MUTA_LUNGA_GIORNI = 70;
 // L'avviso "uova di nuovo commestibili" parte al primo sweep orario da quest'ora
@@ -32,16 +53,34 @@ const MUTA_LUNGA_GIORNI = 70;
 const SOSPENSIONE_NOTIFICA_DALLE = "08:00";
 // Se il cron salta qualche giro, recuperiamo l'avviso per qualche giorno.
 const SOSPENSIONE_RECUPERO_GIORNI = 3;
+// Limiti di recupero: oltre questo ritardo una notifica a orario non parte più.
+const PROMEMORIA_RECUPERO_ORE = 12;
+const AVVISI_ORARI_RECUPERO_MINUTI = 120; // meteo e tramonto
+const ORA_METEO_DEFAULT = "20:00";
+const SWEEP_SLOT = "cron-notifications-hourly-sweep";
+const NOTIFICHE_INVIATE_GIORNI = 30;
+const DEDUP_CHUNK = 100;
 const PUSH_REQUEST_OPTIONS = {
   TTL: 60 * 60,
   urgency: "high" as const,
 };
 
+// Una sola query per pollai, admin, promemoria dovuti e uscita di oggi. I
+// filtri sulle tabelle collegate (vedi caricaPollai) filtrano solo le righe
+// collegate, non tolgono pollai dal risultato.
+const POLLAI_SELECT = [
+  "id, nome, posizione_lat, posizione_lng",
+  "conservazione_ambiente_giorni, conservazione_frigo_giorni",
+  "porta_auto_attiva, porta_auto_chiusura",
+  "pollaio_members(user_id)",
+  "note(id, testo, promemoria_data, promemoria_canale)",
+  "log_uscite(ora_uscita, ora_rientro)",
+].join(", ");
+
 webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC, VAPID_PRIVATE);
 
 interface UserBase {
   userId: string;
-  email: string | null;
   pushAttivo: boolean;
   emailAttivo: boolean;
   categorie: Record<string, boolean>;
@@ -49,12 +88,118 @@ interface UserBase {
   oraMeteo: string;
 }
 
-interface NotificaInput extends UserBase {
-  category: string;
-  riferimentoId: string;
+interface Messaggio {
   push: { title: string; body: string; url?: string; tag?: string };
   emailSubject: string;
   emailBody: string;
+}
+
+// Riga da segnare come "inviata" quando almeno un admin riceve la notifica.
+interface Sorgente {
+  tabella: "note" | "trattamenti";
+  id: string;
+}
+
+interface Candidata extends Messaggio {
+  userId: string;
+  category: string;
+  refId: string;
+  viaPush: boolean;
+  viaEmail: boolean;
+  sorgente?: Sorgente;
+}
+
+interface PollaioRow {
+  id: string;
+  nome: string;
+  posizione_lat: number | null;
+  posizione_lng: number | null;
+  conservazione_ambiente_giorni: number;
+  conservazione_frigo_giorni: number;
+  porta_auto_attiva: boolean;
+  porta_auto_chiusura: string | null;
+  pollaio_members: { user_id: string }[];
+  note: {
+    id: string;
+    testo: string;
+    promemoria_data: string;
+    promemoria_canale: string | null;
+  }[];
+  log_uscite: { ora_uscita: string | null; ora_rientro: string | null }[];
+}
+
+interface PollaioConAdmin {
+  p: PollaioRow;
+  admins: UserBase[];
+}
+
+interface PrefRow {
+  user_id: string;
+  globale_attivo: boolean;
+  push_attivo: boolean;
+  email_attivo: boolean;
+  categorie: Record<string, boolean> | null;
+  ora_notifiche_meteo: string | null;
+}
+
+interface PushSubRow {
+  user_id: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+}
+
+interface Stats {
+  sent: number;
+  perCategoria: Record<string, number>;
+  sweep: boolean;
+  // invii falliti verso servizi esterni (push, email)
+  failed: number;
+  // errori interni (query): la risposta diventa 500
+  errors: number;
+}
+
+type QueryResult = { data: unknown; error: { message: string } | null };
+
+// Errore bloccante: senza questi dati il giro non può decidere cosa inviare.
+function must<T>(res: QueryResult, label: string): T[] {
+  if (res.error) throw new Error(`${label}: ${res.error.message}`);
+  return (res.data ?? []) as T[];
+}
+
+// Errore non bloccante: si salta solo la parte che usa questi dati.
+function rowsOrEmpty<T>(res: QueryResult, label: string, stats: Stats): T[] {
+  if (res.error) {
+    stats.errors++;
+    console.error(`${label}: ${res.error.message}`);
+    return [];
+  }
+  return (res.data ?? []) as T[];
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function unique<T>(values: T[]): T[] {
+  return [...new Set(values)];
+}
+
+function groupByPollaio<T extends { pollaio_id: string }>(rows: T[]): Map<string, T[]> {
+  const map = new Map<string, T[]>();
+  for (const row of rows) {
+    const list = map.get(row.pollaio_id);
+    if (list) list.push(row);
+    else map.set(row.pollaio_id, [row]);
+  }
+  return map;
+}
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
 }
 
 function getIncomingSecret(req: Request): string {
@@ -87,57 +232,18 @@ function hasAcceptedServiceRoleJwt(req: Request): boolean {
   return payload?.role === "service_role";
 }
 
+function isAuthorized(req: Request): boolean {
+  const incomingSecret = getIncomingSecret(req);
+  const hasAcceptedKey = !!incomingSecret && ACCEPTED_FUNCTION_KEYS.includes(incomingSecret);
+  return hasAcceptedKey || hasAcceptedServiceRoleJwt(req);
+}
+
 function shouldSendReminderPush(channel: string | null | undefined): boolean {
   return !channel || channel === "push" || channel === "entrambi";
 }
 
 function shouldSendReminderEmail(channel: string | null | undefined): boolean {
   return channel === "email" || channel === "entrambi";
-}
-
-function getTimePartsInZone(
-  date: Date,
-  timeZone: string,
-): {
-  year: string;
-  month: string;
-  day: string;
-  hour: string;
-  minute: string;
-} {
-  const parts = new Intl.DateTimeFormat("en-GB", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).formatToParts(date);
-
-  const values = new Map(parts.map((part) => [part.type, part.value]));
-  return {
-    year: values.get("year") ?? "0000",
-    month: values.get("month") ?? "01",
-    day: values.get("day") ?? "01",
-    hour: values.get("hour") ?? "00",
-    minute: values.get("minute") ?? "00",
-  };
-}
-
-function getItalyDateKey(date: Date): string {
-  const parts = getTimePartsInZone(date, ITALY_TIME_ZONE);
-  return `${parts.year}-${parts.month}-${parts.day}`;
-}
-
-function getItalyTimeKey(date: Date): string {
-  const parts = getTimePartsInZone(date, ITALY_TIME_ZONE);
-  return `${parts.hour}:${parts.minute}`;
-}
-
-function normalizeTimeKey(timeValue: string | null | undefined): string {
-  if (!timeValue) return "20:00";
-  return timeValue.slice(0, 5);
 }
 
 function parseDateOnly(dateValue: string): { year: number; month: number; day: number } {
@@ -150,7 +256,7 @@ function daysBetweenDateOnly(startDate: string, endDate: string): number {
   const end = parseDateOnly(endDate);
   const startUtc = Date.UTC(start.year, start.month - 1, start.day);
   const endUtc = Date.UTC(end.year, end.month - 1, end.day);
-  return Math.floor((endUtc - startUtc) / 86400000);
+  return Math.floor((endUtc - startUtc) / DAY_MS);
 }
 
 function addDaysToDateOnly(dateValue: string, days: number): string {
@@ -209,8 +315,11 @@ async function buildTomorrowWeatherNotification(
   url.searchParams.set("wind_speed_unit", "kmh");
 
   try {
-    const res = await fetch(url.toString());
-    if (!res.ok) return null;
+    const res = await fetch(url.toString(), { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+    if (!res.ok) {
+      console.error(`Open-Meteo forecast: HTTP ${res.status}`);
+      return null;
+    }
 
     const json = await res.json();
     const forecastDate = json.daily?.time?.[1] as string | undefined;
@@ -245,7 +354,7 @@ async function buildTomorrowWeatherNotification(
       emailBody: `${body}\n\nPrevisione riferita al pollaio "${pollaioNome}".`,
     };
   } catch (error) {
-    console.error("Weather notification error", error);
+    console.error(`Open-Meteo forecast: ${errorMessage(error)}`);
     return null;
   }
 }
@@ -264,58 +373,27 @@ async function getTodaySunsetTime(
   url.searchParams.set("timezone", ITALY_TIME_ZONE);
 
   try {
-    const res = await fetch(url.toString());
-    if (!res.ok) return null;
+    const res = await fetch(url.toString(), { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+    if (!res.ok) {
+      console.error(`Open-Meteo sunset: HTTP ${res.status}`);
+      return null;
+    }
 
     const json = await res.json();
     const sunset = json.daily?.sunset?.[0] as string | undefined;
     return sunset ? sunset.slice(11, 16) : null;
   } catch (error) {
-    console.error("Sunset notification error", error);
+    console.error(`Open-Meteo sunset: ${errorMessage(error)}`);
     return null;
   }
 }
 
-async function alreadySent(
-  supabase: SupabaseClient,
-  userId: string,
-  category: string,
-  refId: string,
-): Promise<boolean> {
-  const { data } = await supabase
-    .from("notifiche_inviate")
-    .select("id")
-    .eq("user_id", userId)
-    .eq("categoria", category)
-    .eq("riferimento_id", refId)
-    .maybeSingle();
-  return !!data;
-}
-
-async function markSent(
-  supabase: SupabaseClient,
-  userId: string,
-  category: string,
-  refId: string,
-) {
-  await supabase.from("notifiche_inviate").insert({
-    user_id: userId,
-    categoria: category,
-    riferimento_id: refId,
-  });
-}
-
 async function sendPush(
-  supabase: SupabaseClient,
-  userId: string,
-  payload: { title: string; body: string; url?: string; tag?: string },
+  subs: PushSubRow[],
+  payload: Messaggio["push"],
+  deadEndpoints: Set<string>,
+  stats: Stats,
 ): Promise<number> {
-  const { data: subs } = await supabase
-    .from("push_subscriptions")
-    .select("endpoint, p256dh, auth")
-    .eq("user_id", userId);
-  if (!subs || subs.length === 0) return 0;
-
   const data = JSON.stringify({
     title: payload.title,
     body: payload.body,
@@ -324,9 +402,9 @@ async function sendPush(
     tag: payload.tag,
   });
 
-  const dead: string[] = [];
   let inviate = 0;
   for (const s of subs) {
+    if (deadEndpoints.has(s.endpoint)) continue;
     try {
       await webpush.sendNotification(
         { endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } },
@@ -336,11 +414,13 @@ async function sendPush(
       inviate++;
     } catch (e) {
       const status = (e as { statusCode?: number }).statusCode;
-      if (status === 404 || status === 410) dead.push(s.endpoint);
+      if (status === 404 || status === 410) {
+        deadEndpoints.add(s.endpoint);
+      } else {
+        stats.failed++;
+        console.error(`Push error${status ? ` ${status}` : ""}: ${errorMessage(e)}`);
+      }
     }
-  }
-  if (dead.length > 0) {
-    await supabase.from("push_subscriptions").delete().in("endpoint", dead);
   }
   return inviate;
 }
@@ -349,6 +429,7 @@ async function sendEmail(
   to: string,
   subject: string,
   body: string,
+  stats: Stats,
 ): Promise<boolean> {
   if (!RESEND_API_KEY) return false;
   try {
@@ -360,456 +441,428 @@ async function sendEmail(
         "content-type": "application/json",
       },
       body: JSON.stringify({ from: RESEND_FROM, to, subject, html }),
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
+    if (!res.ok) {
+      stats.failed++;
+      console.error(`Email error: HTTP ${res.status}`);
+    }
     return res.ok;
   } catch (e) {
-    console.error("Email error", e);
+    stats.failed++;
+    console.error(`Email error: ${errorMessage(e)}`);
     return false;
   }
 }
 
-async function dispatchNotifica(
-  supabase: SupabaseClient,
-  n: NotificaInput,
-): Promise<{ push: boolean; email: boolean }> {
-  if (!n.globaleAttivo) return { push: false, email: false };
-  if (n.categorie[n.category] === false) return { push: false, email: false };
-
-  if (await alreadySent(supabase, n.userId, n.category, n.riferimentoId)) {
-    return { push: false, email: false };
-  }
-
-  let pushOk = false;
-  let emailOk = false;
-
-  if (n.pushAttivo) {
-    const inviate = await sendPush(supabase, n.userId, n.push);
-    pushOk = inviate > 0;
-  }
-  if (n.emailAttivo && n.email) {
-    emailOk = await sendEmail(n.email, n.emailSubject, n.emailBody);
-  }
-
-  if (pushOk || emailOk) {
-    await markSent(supabase, n.userId, n.category, n.riferimentoId);
-  }
-  return { push: pushOk, email: emailOk };
-}
-
-async function loadUserBase(
-  supabase: SupabaseClient,
-  userId: string,
-): Promise<UserBase | null> {
-  const [profileRes, prefRes] = await Promise.all([
-    supabase.from("profiles").select("email").eq("id", userId).maybeSingle(),
-    supabase
-      .from("preferenze_notifiche")
-      .select(
-        "globale_attivo, push_attivo, email_attivo, categorie, ora_notifiche_meteo",
-      )
-      .eq("user_id", userId)
-      .maybeSingle(),
-  ]);
-  const pref = prefRes.data ?? {
-    globale_attivo: true,
-    push_attivo: true,
-    email_attivo: false,
-    categorie: {},
-  };
+function toUserBase(userId: string, pref: PrefRow | undefined): UserBase {
   return {
     userId,
-    email: profileRes.data?.email ?? null,
-    pushAttivo: pref.push_attivo,
-    emailAttivo: pref.email_attivo,
-    categorie: (pref.categorie as Record<string, boolean>) ?? {},
-    globaleAttivo: pref.globale_attivo,
-    oraMeteo: normalizeTimeKey(pref.ora_notifiche_meteo),
+    globaleAttivo: pref?.globale_attivo ?? true,
+    pushAttivo: pref?.push_attivo ?? true,
+    emailAttivo: pref?.email_attivo ?? false,
+    categorie: pref?.categorie ?? {},
+    oraMeteo: (pref?.ora_notifiche_meteo ?? ORA_METEO_DEFAULT).slice(0, 5),
   };
 }
 
-// ── MAIN ───────────────────────────────────────────────
-Deno.serve(async (req: Request) => {
-  // Auth: chiamabile solo con la service-role key nell'header
-  const incomingSecret = getIncomingSecret(req);
-  const hasAcceptedKey = !!incomingSecret && ACCEPTED_FUNCTION_KEYS.includes(incomingSecret);
-  const hasServiceRoleJwt = !hasAcceptedKey && hasAcceptedServiceRoleJwt(req);
+function vuole(user: UserBase, category: string): boolean {
+  return user.globaleAttivo && user.categorie[category] !== false;
+}
 
-  if (!hasAcceptedKey && !hasServiceRoleJwt) {
-    console.warn("Unauthorized cron-notifications request", {
-      hasApiKey: !!req.headers.get("apikey"),
-      hasAuthorization: !!req.headers.get("authorization"),
-    });
-    return new Response(JSON.stringify({ ok: false, error: "Unauthorized" }), {
-      status: 401,
-      headers: { "content-type": "application/json" },
-    });
+// Una candidata per ogni admin che vuole questa categoria e ha almeno un canale.
+function perAdmin(
+  admins: UserBase[],
+  category: string,
+  refId: string,
+  msg: Messaggio,
+  opts: { push?: boolean; email?: boolean; sorgente?: Sorgente } = {},
+): Candidata[] {
+  const result: Candidata[] = [];
+  for (const user of admins) {
+    if (!vuole(user, category)) continue;
+    const viaPush = user.pushAttivo && (opts.push ?? true);
+    const viaEmail = user.emailAttivo && (opts.email ?? true);
+    if (!viaPush && !viaEmail) continue;
+    result.push({ ...msg, userId: user.userId, category, refId, viaPush, viaEmail, sorgente: opts.sorgente });
+  }
+  return result;
+}
+
+// ─── 1. PROMEMORIA ───
+// La query di caricaPollai porta già solo i promemoria dovuti (orario passato,
+// entro il limite di recupero, non ancora inviati).
+function promemoriaDovuti(p: PollaioRow, admins: UserBase[]): Candidata[] {
+  return p.note.flatMap((nota) =>
+    perAdmin(
+      admins,
+      "promemoria",
+      reminderRefId(nota.id, nota.promemoria_data),
+      {
+        push: { title: "🔔 Promemoria", body: nota.testo, url: "/note", tag: `prom-${nota.id}` },
+        emailSubject: "🔔 Promemoria · Poliner",
+        emailBody: nota.testo,
+      },
+      {
+        push: shouldSendReminderPush(nota.promemoria_canale),
+        email: shouldSendReminderEmail(nota.promemoria_canale),
+        sorgente: { tabella: "note", id: nota.id },
+      },
+    )
+  );
+}
+
+// ─── 2. METEO DI DOMANI ───
+// All'ora scelta dall'utente (o alla prima esecuzione dopo).
+async function meteoDiDomani(
+  p: PollaioRow,
+  admins: UserBase[],
+  clock: ItalyClock,
+): Promise<Candidata[]> {
+  if (p.posizione_lat === null || p.posizione_lng === null) return [];
+  const dovuti = admins.filter((u) =>
+    isDailyTimeDue(u.oraMeteo, clock, AVVISI_ORARI_RECUPERO_MINUTI)
+  );
+  if (!dovuti.some((u) => u.pushAttivo && vuole(u, "meteo"))) return [];
+
+  const meteo = await buildTomorrowWeatherNotification(
+    Number(p.posizione_lat),
+    Number(p.posizione_lng),
+    p.nome,
+  );
+  if (!meteo) return [];
+
+  return perAdmin(dovuti, "meteo", `${p.id}-${meteo.forecastDate}`, {
+    push: {
+      title: "⛅ Meteo di domani",
+      body: meteo.body,
+      url: "/meteo",
+      tag: `meteo-${meteo.forecastDate}`,
+    },
+    emailSubject: "⛅ Meteo di domani · Poliner",
+    emailBody: meteo.emailBody,
+  }, { email: false });
+}
+
+// ─── 3. CHIUSURA POLLAIO AL TRAMONTO ───
+// Dal tramonto in poi (non solo nel minuto esatto), se il pollaio risulta
+// ancora aperto.
+async function chiusuraPollaio(
+  p: PollaioRow,
+  admins: UserBase[],
+  clock: ItalyClock,
+): Promise<Candidata[]> {
+  // Con la chiusura automatica il pollaio si chiude (e si registra) da
+  // solo: il promemoria del tramonto sarebbe solo rumore.
+  if (p.porta_auto_attiva && p.porta_auto_chiusura) return [];
+  if (p.posizione_lat === null || p.posizione_lng === null) return [];
+  if (!admins.some((u) => u.pushAttivo && vuole(u, "chiusura_pollaio"))) return [];
+
+  const uscitaOggi = p.log_uscite[0];
+  if (!uscitaOggi?.ora_uscita || uscitaOggi.ora_rientro) return [];
+
+  const sunsetTime = await getTodaySunsetTime(
+    Number(p.posizione_lat),
+    Number(p.posizione_lng),
+    clock.date,
+  );
+  if (!sunsetTime || !isDailyTimeDue(sunsetTime, clock, AVVISI_ORARI_RECUPERO_MINUTI)) {
+    return [];
   }
 
-  const supabase = createClient(SUPABASE_URL, SERVICE_ROLE);
-  const now = new Date();
-  const today = getItalyDateKey(now);
-  const currentTime = getItalyTimeKey(now);
-  const shouldRunHourlySweep = currentTime.endsWith(`:${HOURLY_SWEEP_MINUTE}`);
+  return perAdmin(admins, "chiusura_pollaio", `${p.id}-${clock.date}`, {
+    push: {
+      title: "🌙 È ora di chiudere il pollaio",
+      body: `Tramonto alle ${sunsetTime}: se le galline sono ancora fuori, e il momento di farle rientrare.`,
+      url: "/",
+      tag: `chiusura-${p.id}-${clock.date}`,
+    },
+    emailSubject: "🌙 È ora di chiudere il pollaio · Poliner",
+    emailBody: `Nel pollaio "${p.nome}" risulta ancora aperta l'uscita di oggi e il tramonto e alle ${sunsetTime}.`,
+  }, { email: false });
+}
 
-  const { data: pollai } = await supabase
-    .from("pollai")
-    .select(
-      "id, nome, posizione_lat, posizione_lng, conservazione_ambiente_giorni, conservazione_frigo_giorni, porta_auto_attiva, porta_auto_chiusura",
-    );
-  if (!pollai) {
-    return new Response(JSON.stringify({ ok: true, processed: 0 }), {
-      headers: { "content-type": "application/json" },
-    });
+// ─── 4. SWEEP ORARIO ───
+// Avvisi giornalieri (dedup per giorno o per occorrenza), ricontrollati una
+// volta all'ora: alla prima esecuzione dell'ora, qualunque sia il minuto.
+async function prendiTurnoSweep(
+  supabase: SupabaseClient,
+  now: Date,
+  stats: Stats,
+): Promise<boolean> {
+  const { data, error } = await supabase.rpc("cron_claim_slot", {
+    p_slot_name: SWEEP_SLOT,
+    p_slot: hourSlot(now).toISOString(),
+  });
+  if (error) {
+    stats.errors++;
+    console.error(`cron_claim_slot: ${error.message}`);
+    return false;
   }
+  return data === true;
+}
 
-  const stats = {
-    promemoria: 0,
-    meteo: 0,
-    chiusura_pollaio: 0,
-    uova_scadenza: 0,
-    manutenzione: 0,
-    trattamenti: 0,
-    scorte: 0,
-    fine_produzione: 0,
-    muta_lunga: 0,
-    sospensione_uova: 0,
-  };
+interface UovoRow {
+  pollaio_id: string;
+  data_deposizione: string;
+  conservazione: string;
+}
 
-  for (const p of pollai) {
-    // Trova tutti gli admin del pollaio (li avvisiamo tutti)
-    const { data: members } = await supabase
-      .from("pollaio_members")
-      .select("user_id")
-      .eq("pollaio_id", p.id)
-      .eq("ruolo", "admin");
-    const adminIds = (members ?? []).map((m: { user_id: string }) => m.user_id as string);
-    if (adminIds.length === 0) continue;
+interface VoceRow {
+  id: string;
+  pollaio_id: string;
+  nome: string;
+  frequenza_giorni: number;
+  manutenzioni: { data: string }[];
+}
 
-    const adminBases: UserBase[] = [];
-    for (const id of adminIds) {
-      const ub = await loadUserBase(supabase, id);
-      if (ub) adminBases.push(ub);
-    }
+interface TrattamentoRow {
+  id: string;
+  pollaio_id: string;
+  tipo: string;
+  prossima_data: string | null;
+  animale_id: string | null;
+}
 
-    const shouldRunWeather =
-      p.posizione_lat !== null &&
-      p.posizione_lng !== null &&
-      adminBases.some(
-        (ub) =>
-          ub.oraMeteo === currentTime &&
-          ub.globaleAttivo &&
-          ub.pushAttivo &&
-          ub.categorie.meteo !== false,
-      );
+interface ScortaRow {
+  id: string;
+  pollaio_id: string;
+  nome: string;
+  quantita: number | null;
+  soglia_avviso: number | null;
+}
 
-    // Con la chiusura automatica il pollaio si chiude (e si registra) da
-    // solo: il promemoria del tramonto sarebbe solo rumore.
-    const chiusuraAutomatica = Boolean(p.porta_auto_attiva && p.porta_auto_chiusura);
-    const shouldCheckSunsetReminder =
-      !chiusuraAutomatica &&
-      p.posizione_lat !== null &&
-      p.posizione_lng !== null &&
-      adminBases.some(
-        (ub) =>
-          ub.globaleAttivo &&
-          ub.pushAttivo &&
-          ub.categorie.chiusura_pollaio !== false,
-      );
+interface AnimaleRow {
+  id: string;
+  pollaio_id: string;
+  nome: string;
+  razza_id: string | null;
+  data_nascita: string | null;
+  eta_approssimativa_mesi: number | null;
+}
 
-    // ─── 1. PROMEMORIA ───
-    const { data: promemoria } = await supabase
-      .from("note")
-      .select("id, testo, promemoria_data, promemoria_canale")
-      .eq("pollaio_id", p.id)
-      .eq("archiviata", false)
-      .eq("promemoria_inviato", false)
-      .not("promemoria_data", "is", null)
-      .lte("promemoria_data", now.toISOString());
+interface MutaRow {
+  pollaio_id: string;
+  animale_id: string;
+  data_inizio: string;
+}
 
-    for (const pr of promemoria ?? []) {
-      let anyDispatched = false;
-      const allowPush = shouldSendReminderPush(pr.promemoria_canale);
-      const allowEmail = shouldSendReminderEmail(pr.promemoria_canale);
+interface SospensioneRow {
+  id: string;
+  pollaio_id: string;
+  data_fine: string;
+  tutte: boolean;
+  animale_ids: string[] | null;
+}
 
-      for (const ub of adminBases) {
-        const { push, email } = await dispatchNotifica(supabase, {
-          ...ub,
-          pushAttivo: ub.pushAttivo && allowPush,
-          emailAttivo: ub.emailAttivo && allowEmail,
-          category: "promemoria",
-          riferimentoId: pr.id,
-          push: { title: "🔔 Promemoria", body: pr.testo, url: "/note", tag: `prom-${pr.id}` },
-          emailSubject: "🔔 Promemoria · Poliner",
-          emailBody: pr.testo,
-        });
-        if (push || email) anyDispatched = true;
-      }
-      if (anyDispatched) {
-        await supabase.from("note").update({ promemoria_inviato: true }).eq("id", pr.id);
-        stats.promemoria++;
-      }
-    }
+async function sweepOrario(
+  supabase: SupabaseClient,
+  pollai: PollaioConAdmin[],
+  now: Date,
+  clock: ItalyClock,
+  stats: Stats,
+): Promise<Candidata[]> {
+  const ids = pollai.map(({ p }) => p.id);
+  const today = clock.date;
+  const tra3gg = new Date(now.getTime() + 3 * DAY_MS).toISOString();
+  const controllaSospensioni = clock.time >= SOSPENSIONE_NOTIFICA_DALLE;
+  const nessunaRiga: QueryResult = { data: [], error: null };
 
-    if (shouldRunWeather) {
-      const weatherNotification = await buildTomorrowWeatherNotification(
-        Number(p.posizione_lat),
-        Number(p.posizione_lng),
-        p.nome,
-      );
-
-      if (weatherNotification) {
-        for (const ub of adminBases) {
-          if (ub.oraMeteo !== currentTime) continue;
-
-          const { push, email } = await dispatchNotifica(supabase, {
-            ...ub,
-            emailAttivo: false,
-            category: "meteo",
-            riferimentoId: `${p.id}-${weatherNotification.forecastDate}`,
-            push: {
-              title: "⛅ Meteo di domani",
-              body: weatherNotification.body,
-              url: "/meteo",
-              tag: `meteo-${weatherNotification.forecastDate}`,
-            },
-            emailSubject: "⛅ Meteo di domani · Poliner",
-            emailBody: weatherNotification.emailBody,
-          });
-          if (push || email) stats.meteo++;
-        }
-      }
-    }
-
-    if (shouldCheckSunsetReminder) {
-      const { data: uscitaOggi } = await supabase
-        .from("log_uscite")
-        .select("id, ora_uscita, ora_rientro")
-        .eq("pollaio_id", p.id)
-        .eq("data", today)
-        .maybeSingle();
-
-      if (uscitaOggi?.ora_uscita && !uscitaOggi.ora_rientro) {
-        const sunsetTime = await getTodaySunsetTime(
-          Number(p.posizione_lat),
-          Number(p.posizione_lng),
-          today,
-        );
-
-        if (sunsetTime === currentTime) {
-          for (const ub of adminBases) {
-            const { push, email } = await dispatchNotifica(supabase, {
-              ...ub,
-              emailAttivo: false,
-              category: "chiusura_pollaio",
-              riferimentoId: `${p.id}-${today}`,
-              push: {
-                title: "🌙 È ora di chiudere il pollaio",
-                body: `Tramonto alle ${sunsetTime}: se le galline sono ancora fuori, e il momento di farle rientrare.`,
-                url: "/",
-                tag: `chiusura-${p.id}-${today}`,
-              },
-              emailSubject: "🌙 È ora di chiudere il pollaio · Poliner",
-              emailBody: `Nel pollaio "${p.nome}" risulta ancora aperta l'uscita di oggi e il tramonto e alle ${sunsetTime}.`,
-            });
-            if (push || email) stats.chiusura_pollaio++;
-          }
-        }
-      }
-    }
-
-    if (!shouldRunHourlySweep) {
-      continue;
-    }
-
-    // ─── 2. UOVA IN SCADENZA ───
-    const { data: uova } = await supabase
+  // Una query per tabella, per tutti i pollai insieme.
+  const [
+    uovaRes,
+    vociRes,
+    trattamentiRes,
+    scorteRes,
+    animaliRes,
+    muteRes,
+    sospFiniteRes,
+    sospAttiveRes,
+  ] = await Promise.all([
+    supabase
       .from("uova")
-      .select("id, data_deposizione, conservazione")
-      .eq("pollaio_id", p.id)
-      .eq("stato", "disponibile");
-    const ambGg = p.conservazione_ambiente_giorni;
-    const frigoGg = p.conservazione_frigo_giorni;
+      .select("pollaio_id, data_deposizione, conservazione")
+      .in("pollaio_id", ids)
+      .eq("stato", "disponibile"),
+    // Per ogni voce attiva solo l'ultima manutenzione fatta.
+    supabase
+      .from("manutenzioni_voci")
+      .select("id, pollaio_id, nome, frequenza_giorni, manutenzioni(data)")
+      .in("pollaio_id", ids)
+      .eq("attivo", true)
+      .order("data", { referencedTable: "manutenzioni", ascending: false })
+      .limit(1, { referencedTable: "manutenzioni" }),
+    supabase
+      .from("trattamenti")
+      .select("id, pollaio_id, tipo, prossima_data, animale_id")
+      .in("pollaio_id", ids)
+      .eq("notifica_inviata", false)
+      .not("prossima_data", "is", null)
+      .lte("prossima_data", tra3gg),
+    supabase
+      .from("scorte_cibo")
+      .select("id, pollaio_id, nome, quantita, soglia_avviso")
+      .in("pollaio_id", ids)
+      .not("quantita", "is", null)
+      .not("soglia_avviso", "is", null),
+    supabase
+      .from("animali")
+      .select("id, pollaio_id, nome, razza_id, data_nascita, eta_approssimativa_mesi")
+      .in("pollaio_id", ids)
+      .eq("attivo", true)
+      .eq("tipo", "gallina"),
+    supabase
+      .from("periodi_muta")
+      .select("pollaio_id, animale_id, data_inizio")
+      .in("pollaio_id", ids)
+      .is("data_fine", null),
+    controllaSospensioni
+      ? supabase
+        .from("sospensioni_uova")
+        .select("id, pollaio_id, data_fine, tutte, animale_ids")
+        .in("pollaio_id", ids)
+        .gte("data_fine", addDaysToDateOnly(today, -SOSPENSIONE_RECUPERO_GIORNI))
+        .lt("data_fine", today)
+      : nessunaRiga,
+    controllaSospensioni
+      ? supabase
+        .from("sospensioni_uova")
+        .select("pollaio_id, tutte, animale_ids")
+        .in("pollaio_id", ids)
+        .lte("data_inizio", today)
+        .gte("data_fine", today)
+      : nessunaRiga,
+  ]);
+
+  const uovaPer = groupByPollaio(rowsOrEmpty<UovoRow>(uovaRes, "uova", stats));
+  const vociPer = groupByPollaio(rowsOrEmpty<VoceRow>(vociRes, "manutenzioni_voci", stats));
+  const trattamentiPer = groupByPollaio(
+    rowsOrEmpty<TrattamentoRow>(trattamentiRes, "trattamenti", stats),
+  );
+  const scortePer = groupByPollaio(rowsOrEmpty<ScortaRow>(scorteRes, "scorte_cibo", stats));
+  const animaliRows = rowsOrEmpty<AnimaleRow>(animaliRes, "animali", stats);
+  const animaliPer = groupByPollaio(animaliRows);
+  const mutePer = groupByPollaio(rowsOrEmpty<MutaRow>(muteRes, "periodi_muta", stats));
+  const sospFinitePer = groupByPollaio(
+    rowsOrEmpty<SospensioneRow>(sospFiniteRes, "sospensioni_uova", stats),
+  );
+  const sospAttivePer = groupByPollaio(
+    rowsOrEmpty<Omit<SospensioneRow, "id" | "data_fine">>(sospAttiveRes, "sospensioni_uova", stats),
+  );
+  const animaleNomeMap = new Map(animaliRows.map((a) => [a.id, a.nome]));
+
+  const result: Candidata[] = [];
+  for (const { p, admins } of pollai) {
+    const add = (
+      category: string,
+      refId: string,
+      msg: Messaggio,
+      opts?: { email?: boolean; sorgente?: Sorgente },
+    ) => result.push(...perAdmin(admins, category, refId, msg, opts));
+
+    // ─── UOVA IN SCADENZA ───
     let uovaScadIn5 = 0;
     let uovaScadIn2 = 0;
-    for (const u of uova ?? []) {
-      const dep = new Date(u.data_deposizione);
-      const maxGg = u.conservazione === "frigo" ? frigoGg : ambGg;
-      const scad = new Date(dep.getTime() + maxGg * 86400000);
-      const rim = Math.ceil((scad.getTime() - now.getTime()) / 86400000);
+    for (const u of uovaPer.get(p.id) ?? []) {
+      const maxGg = u.conservazione === "frigo"
+        ? p.conservazione_frigo_giorni
+        : p.conservazione_ambiente_giorni;
+      const scad = new Date(u.data_deposizione).getTime() + maxGg * DAY_MS;
+      const rim = Math.ceil((scad - now.getTime()) / DAY_MS);
       if (rim === 5) uovaScadIn5++;
       else if (rim === 2) uovaScadIn2++;
     }
     if (uovaScadIn5 > 0) {
-      for (const ub of adminBases) {
-        const { push, email } = await dispatchNotifica(supabase, {
-          ...ub,
-          category: "uova_scadenza",
-          riferimentoId: `${p.id}-5gg-${today}`,
-          push: {
-            title: "⚠️ Uova in scadenza",
-            body: `${uovaScadIn5} uova scadono tra 5 giorni — usale o regalale!`,
-            url: "/uova",
-            tag: "uova-5gg",
-          },
-          emailSubject: "⚠️ Hai uova in scadenza",
-          emailBody: `Hai ${uovaScadIn5} uova nel pollaio "${p.nome}" che scadranno tra 5 giorni. Puoi usarle in cucina o regalarle.`,
-        });
-        if (push || email) stats.uova_scadenza++;
-      }
+      add("uova_scadenza", `${p.id}-5gg-${today}`, {
+        push: {
+          title: "⚠️ Uova in scadenza",
+          body: `${uovaScadIn5} uova scadono tra 5 giorni — usale o regalale!`,
+          url: "/uova",
+          tag: "uova-5gg",
+        },
+        emailSubject: "⚠️ Hai uova in scadenza",
+        emailBody: `Hai ${uovaScadIn5} uova nel pollaio "${p.nome}" che scadranno tra 5 giorni. Puoi usarle in cucina o regalarle.`,
+      });
     }
     if (uovaScadIn2 > 0) {
-      for (const ub of adminBases) {
-        const { push, email } = await dispatchNotifica(supabase, {
-          ...ub,
-          category: "uova_scadenza",
-          riferimentoId: `${p.id}-2gg-${today}`,
-          push: {
-            title: "🚨 Uova in scadenza dopodomani",
-            body: `${uovaScadIn2} uova scadono in 2 giorni!`,
-            url: "/uova",
-            tag: "uova-2gg",
-          },
-          emailSubject: "🚨 Uova in scadenza dopodomani",
-          emailBody: `Hai ${uovaScadIn2} uova nel pollaio "${p.nome}" che scadranno tra 2 giorni. Sbrigati!`,
-        });
-        if (push || email) stats.uova_scadenza++;
-      }
+      add("uova_scadenza", `${p.id}-2gg-${today}`, {
+        push: {
+          title: "🚨 Uova in scadenza dopodomani",
+          body: `${uovaScadIn2} uova scadono in 2 giorni!`,
+          url: "/uova",
+          tag: "uova-2gg",
+        },
+        emailSubject: "🚨 Uova in scadenza dopodomani",
+        emailBody: `Hai ${uovaScadIn2} uova nel pollaio "${p.nome}" che scadranno tra 2 giorni. Sbrigati!`,
+      });
     }
 
-    // ─── 3. MANUTENZIONE (voci dinamiche) ───
-    const { data: voci } = await supabase
-      .from("manutenzioni_voci")
-      .select("id, nome, icona, frequenza_giorni")
-      .eq("pollaio_id", p.id)
-      .eq("attivo", true);
-    const { data: manut } = await supabase
-      .from("manutenzioni")
-      .select("voce_id, data")
-      .eq("pollaio_id", p.id)
-      .order("data", { ascending: false });
-    const ultimoMap = new Map<string, string>();
-    for (const m of manut ?? []) {
-      if (!ultimoMap.has(m.voce_id as string)) {
-        ultimoMap.set(m.voce_id as string, m.data as string);
-      }
-    }
-    for (const voce of voci ?? []) {
-      const ultimo = ultimoMap.get(voce.id as string);
+    // ─── MANUTENZIONE (voci dinamiche) ───
+    for (const voce of vociPer.get(p.id) ?? []) {
+      const ultimo = voce.manutenzioni[0]?.data;
       if (!ultimo) continue; // mai fatta → nessuna notifica
-      const giorni = Math.floor((now.getTime() - new Date(ultimo).getTime()) / 86400000);
-      const rim = (voce.frequenza_giorni as number) - giorni;
+      const giorni = Math.floor((now.getTime() - new Date(ultimo).getTime()) / DAY_MS);
+      const rim = voce.frequenza_giorni - giorni;
       if (rim < 0) {
-        for (const ub of adminBases) {
-          const { push, email } = await dispatchNotifica(supabase, {
-            ...ub,
-            category: "manutenzione",
-            riferimentoId: `${voce.id}-scaduta-${today}`,
-            push: {
-              title: "⚠️ Manutenzione in ritardo",
-              body: `${voce.nome}: ${Math.abs(rim)} giorni di ritardo`,
-              url: "/manutenzione",
-              tag: `manut-${voce.id}`,
-            },
-            emailSubject: `⚠️ ${voce.nome} in ritardo`,
-            emailBody: `La manutenzione "${voce.nome}" del pollaio "${p.nome}" è in ritardo di ${Math.abs(rim)} giorni.`,
-          });
-          if (push || email) stats.manutenzione++;
-        }
-      } else if (rim === 1) {
-        for (const ub of adminBases) {
-          const { push, email } = await dispatchNotifica(supabase, {
-            ...ub,
-            category: "manutenzione",
-            riferimentoId: `${voce.id}-domani-${today}`,
-            push: {
-              title: "🔔 Manutenzione domani",
-              body: `Domani tocca: ${voce.nome}`,
-              url: "/manutenzione",
-              tag: `manut-${voce.id}-1d`,
-            },
-            emailSubject: "🔔 Manutenzione domani",
-            emailBody: `Promemoria: domani tocca "${voce.nome}" per il pollaio "${p.nome}".`,
-          });
-          if (push || email) stats.manutenzione++;
-        }
-      }
-    }
-
-    // ─── 4. TRATTAMENTI ───
-    const tra3gg = new Date(now.getTime() + 3 * 86400000).toISOString();
-    const { data: trattamenti } = await supabase
-      .from("trattamenti")
-      .select("id, tipo, prossima_data, animale_id")
-      .eq("pollaio_id", p.id)
-      .eq("notifica_inviata", false)
-      .not("prossima_data", "is", null)
-      .lte("prossima_data", tra3gg);
-    for (const t of trattamenti ?? []) {
-      if (!t.prossima_data) continue;
-      let anyDispatched = false;
-      for (const ub of adminBases) {
-        const { push, email } = await dispatchNotifica(supabase, {
-          ...ub,
-          category: "trattamenti",
-          riferimentoId: t.id,
+        add("manutenzione", `${voce.id}-scaduta-${today}`, {
           push: {
-            title: "💊 Trattamento in arrivo",
-            body: `${t.tipo} — entro 3 giorni`,
-            url: t.animale_id ? `/galline/${t.animale_id}` : "/galline",
-            tag: `tratt-${t.id}`,
+            title: "⚠️ Manutenzione in ritardo",
+            body: `${voce.nome}: ${Math.abs(rim)} giorni di ritardo`,
+            url: "/manutenzione",
+            tag: `manut-${voce.id}`,
           },
-          emailSubject: `💊 ${t.tipo} in arrivo`,
-          emailBody: `Il trattamento "${t.tipo}" del pollaio "${p.nome}" è previsto per il ${new Date(
-            t.prossima_data,
-          ).toLocaleDateString("it-IT")}.`,
+          emailSubject: `⚠️ ${voce.nome} in ritardo`,
+          emailBody: `La manutenzione "${voce.nome}" del pollaio "${p.nome}" è in ritardo di ${Math.abs(rim)} giorni.`,
         });
-        if (push || email) anyDispatched = true;
-      }
-      if (anyDispatched) {
-        await supabase.from("trattamenti").update({ notifica_inviata: true }).eq("id", t.id);
-        stats.trattamenti++;
+      } else if (rim === 1) {
+        add("manutenzione", `${voce.id}-domani-${today}`, {
+          push: {
+            title: "🔔 Manutenzione domani",
+            body: `Domani tocca: ${voce.nome}`,
+            url: "/manutenzione",
+            tag: `manut-${voce.id}-1d`,
+          },
+          emailSubject: "🔔 Manutenzione domani",
+          emailBody: `Promemoria: domani tocca "${voce.nome}" per il pollaio "${p.nome}".`,
+        });
       }
     }
 
-    // ─── 5. SCORTE BASSE ───
-    const { data: scorte } = await supabase
-      .from("scorte_cibo")
-      .select("id, nome, quantita, soglia_avviso")
-      .eq("pollaio_id", p.id)
-      .not("quantita", "is", null)
-      .not("soglia_avviso", "is", null);
-    for (const s of scorte ?? []) {
+    // ─── TRATTAMENTI ───
+    for (const t of trattamentiPer.get(p.id) ?? []) {
+      if (!t.prossima_data) continue;
+      add("trattamenti", t.id, {
+        push: {
+          title: "💊 Trattamento in arrivo",
+          body: `${t.tipo} — entro 3 giorni`,
+          url: t.animale_id ? `/galline/${t.animale_id}` : "/galline",
+          tag: `tratt-${t.id}`,
+        },
+        emailSubject: `💊 ${t.tipo} in arrivo`,
+        emailBody: `Il trattamento "${t.tipo}" del pollaio "${p.nome}" è previsto per il ${new Date(
+          t.prossima_data,
+        ).toLocaleDateString("it-IT")}.`,
+      }, { sorgente: { tabella: "trattamenti", id: t.id } });
+    }
+
+    // ─── SCORTE BASSE ───
+    for (const s of scortePer.get(p.id) ?? []) {
       if (s.quantita === null || s.soglia_avviso === null) continue;
       if (Number(s.quantita) > Number(s.soglia_avviso)) continue;
-      for (const ub of adminBases) {
-        const { push, email } = await dispatchNotifica(supabase, {
-          ...ub,
-          category: "scorte",
-          riferimentoId: `${s.id}-${today}`,
-          push: {
-            title: "📦 Scorta bassa",
-            body: `${s.nome} sta finendo — aggiungila alla lista della spesa`,
-            url: "/scorte",
-            tag: `scorta-${s.id}`,
-          },
-          emailSubject: `📦 ${s.nome} sta finendo`,
-          emailBody: `La scorta di "${s.nome}" è scesa sotto la soglia di avviso. Quantità attuale: ${s.quantita}.`,
-        });
-        if (push || email) stats.scorte++;
-      }
+      add("scorte", `${s.id}-${today}`, {
+        push: {
+          title: "📦 Scorta bassa",
+          body: `${s.nome} sta finendo — aggiungila alla lista della spesa`,
+          url: "/scorte",
+          tag: `scorta-${s.id}`,
+        },
+        emailSubject: `📦 ${s.nome} sta finendo`,
+        emailBody: `La scorta di "${s.nome}" è scesa sotto la soglia di avviso. Quantità attuale: ${s.quantita}.`,
+      });
     }
 
-    const { data: animali } = await supabase
-      .from("animali")
-      .select("id, nome, tipo, razza_id, data_nascita, eta_approssimativa_mesi")
-      .eq("pollaio_id", p.id)
-      .eq("attivo", true)
-      .eq("tipo", "gallina");
-
-    const animaleNomeMap = new Map<string, string>();
-    for (const animale of animali ?? []) {
-      animaleNomeMap.set(animale.id, animale.nome);
-
+    // ─── FINE PRODUZIONE ───
+    for (const animale of animaliPer.get(p.id) ?? []) {
       const fineProduzioneMesi = trovaRazza(animale.razza_id)?.fineProduzioneMesi ?? 36;
       const etaMesi = getAgeInMonths(
         animale.data_nascita,
@@ -818,8 +871,8 @@ Deno.serve(async (req: Request) => {
       );
       if (etaMesi === null) continue;
 
-      let riferimentoId: string | null = null;
-      let pushBody: string | null = null;
+      let riferimentoId: string;
+      let pushBody: string;
 
       if (animale.data_nascita) {
         const sogliaData = addMonthsToDateOnly(animale.data_nascita, fineProduzioneMesi);
@@ -829,70 +882,47 @@ Deno.serve(async (req: Request) => {
         }
 
         riferimentoId = `${animale.id}-${sogliaData}`;
-        pushBody =
-          giorniAllaSoglia === 0
-            ? `${animale.nome} raggiunge oggi la soglia di fine produzione.`
-            : `${animale.nome} si avvicina alla fine della vita produttiva (${giorniAllaSoglia} giorni).`;
+        pushBody = giorniAllaSoglia === 0
+          ? `${animale.nome} raggiunge oggi la soglia di fine produzione.`
+          : `${animale.nome} si avvicina alla fine della vita produttiva (${giorniAllaSoglia} giorni).`;
       } else {
         const mesiRimanenti = fineProduzioneMesi - etaMesi;
         if (mesiRimanenti < 0 || mesiRimanenti > 1) continue;
 
         riferimentoId = `${animale.id}-approx-${fineProduzioneMesi}`;
-        pushBody =
-          mesiRimanenti === 0
-            ? `${animale.nome} e ormai oltre il picco produttivo.`
-            : `${animale.nome} si avvicina alla fine della vita produttiva.`;
+        pushBody = mesiRimanenti === 0
+          ? `${animale.nome} e ormai oltre il picco produttivo.`
+          : `${animale.nome} si avvicina alla fine della vita produttiva.`;
       }
 
-      if (!riferimentoId || !pushBody) continue;
-
-      for (const ub of adminBases) {
-        const { push, email } = await dispatchNotifica(supabase, {
-          ...ub,
-          emailAttivo: false,
-          category: "fine_produzione",
-          riferimentoId,
-          push: {
-            title: "🐔 Fine produzione in arrivo",
-            body: pushBody,
-            url: "/galline",
-            tag: `fine-prod-${animale.id}`,
-          },
-          emailSubject: "🐔 Fine produzione in arrivo · Poliner",
-          emailBody: `${pushBody}\n\nControlla la scheda di ${animale.nome} per i dettagli.`,
-        });
-        if (push || email) stats.fine_produzione++;
-      }
+      add("fine_produzione", riferimentoId, {
+        push: {
+          title: "🐔 Fine produzione in arrivo",
+          body: pushBody,
+          url: "/galline",
+          tag: `fine-prod-${animale.id}`,
+        },
+        emailSubject: "🐔 Fine produzione in arrivo · Poliner",
+        emailBody: `${pushBody}\n\nControlla la scheda di ${animale.nome} per i dettagli.`,
+      }, { email: false });
     }
 
-    const { data: muteAperte } = await supabase
-      .from("periodi_muta")
-      .select("animale_id, data_inizio")
-      .eq("pollaio_id", p.id)
-      .is("data_fine", null);
-
-    for (const muta of muteAperte ?? []) {
+    // ─── MUTA LUNGA ───
+    for (const muta of mutePer.get(p.id) ?? []) {
       const giorniInMuta = daysBetweenDateOnly(muta.data_inizio, today);
       if (giorniInMuta < MUTA_LUNGA_GIORNI) continue;
 
       const nomeAnimale = animaleNomeMap.get(muta.animale_id) ?? "Una gallina";
-      for (const ub of adminBases) {
-        const { push, email } = await dispatchNotifica(supabase, {
-          ...ub,
-          emailAttivo: false,
-          category: "muta_lunga",
-          riferimentoId: `${muta.animale_id}-${muta.data_inizio}`,
-          push: {
-            title: "🪶 Muta lunga",
-            body: `${nomeAnimale} e in muta da ${giorniInMuta} giorni.`,
-            url: `/galline/${muta.animale_id}`,
-            tag: `muta-${muta.animale_id}`,
-          },
-          emailSubject: "🪶 Muta lunga · Poliner",
-          emailBody: `${nomeAnimale} e in muta da ${giorniInMuta} giorni. Controlla la sua scheda nell'app.`,
-        });
-        if (push || email) stats.muta_lunga++;
-      }
+      add("muta_lunga", `${muta.animale_id}-${muta.data_inizio}`, {
+        push: {
+          title: "🪶 Muta lunga",
+          body: `${nomeAnimale} e in muta da ${giorniInMuta} giorni.`,
+          url: `/galline/${muta.animale_id}`,
+          tag: `muta-${muta.animale_id}`,
+        },
+        emailSubject: "🪶 Muta lunga · Poliner",
+        emailBody: `${nomeAnimale} e in muta da ${giorniInMuta} giorni. Controlla la sua scheda nell'app.`,
+      }, { email: false });
     }
 
     // ─── SOSPENSIONE UOVA TERMINATA ───
@@ -901,71 +931,278 @@ Deno.serve(async (req: Request) => {
     // se le date cambiano l'avviso riparte). Le galline ancora coperte da
     // un'altra sospensione in corso vengono escluse dall'avviso (stessa
     // regola di `gallineTornateLibere` in lib/utils/sospensioni.ts).
-    if (currentTime >= SOSPENSIONE_NOTIFICA_DALLE) {
-      const [{ data: sospensioniFinite }, { data: sospensioniAttive }] = await Promise.all([
-        supabase
-          .from("sospensioni_uova")
-          .select("id, data_fine, tutte, animale_ids")
-          .eq("pollaio_id", p.id)
-          .gte("data_fine", addDaysToDateOnly(today, -SOSPENSIONE_RECUPERO_GIORNI))
-          .lt("data_fine", today),
-        supabase
-          .from("sospensioni_uova")
-          .select("tutte, animale_ids")
-          .eq("pollaio_id", p.id)
-          .lte("data_inizio", today)
-          .gte("data_fine", today),
-      ]);
-      const tuttoAncoraSospeso = (sospensioniAttive ?? []).some((a) => a.tutte);
-      const ancoraSospese = new Set<string>(
-        (sospensioniAttive ?? []).flatMap((a) => (a.animale_ids ?? []) as string[]),
+    const sospensioniAttive = sospAttivePer.get(p.id) ?? [];
+    const tuttoAncoraSospeso = sospensioniAttive.some((a) => a.tutte);
+    const ancoraSospese = new Set<string>(
+      sospensioniAttive.flatMap((a) => a.animale_ids ?? []),
+    );
+    const nomeDi = (id: string) => animaleNomeMap.get(id) ?? "una gallina";
+
+    for (const s of sospFinitePer.get(p.id) ?? []) {
+      if (tuttoAncoraSospeso) continue;
+      let chi: string;
+      if (s.tutte) {
+        chi = ancoraSospese.size > 0
+          ? `delle tue galline (tranne ${elencoNomi(Array.from(ancoraSospese, nomeDi))})`
+          : "delle tue galline";
+      } else {
+        const libere = (s.animale_ids ?? []).filter((id) => !ancoraSospese.has(id));
+        if (libere.length === 0) continue;
+        chi = `di ${elencoNomi(libere.map(nomeDi))}`;
+      }
+      const daOggi = addDaysToDateOnly(s.data_fine, 1) === today;
+      const body = daOggi
+        ? `Da oggi puoi di nuovo mangiare le uova ${chi}. Quelle raccolte durante la sospensione restano da buttare.`
+        : `Le uova ${chi} sono di nuovo commestibili. Quelle raccolte durante la sospensione restano da buttare.`;
+
+      add("sospensione_uova", `${s.id}-${s.data_fine}`, {
+        push: {
+          title: "✅ Uova di nuovo commestibili",
+          body,
+          url: "/uova/sospensioni",
+          tag: `sosp-${s.id}`,
+        },
+        emailSubject: "✅ Uova di nuovo commestibili · Poliner",
+        emailBody: `${body}\n\nPollaio "${p.nome}".`,
+      });
+    }
+  }
+  return result;
+}
+
+// ─── INVIO ───
+// Una sola query di dedup per tutte le candidate del giro.
+async function chiaviGiaInviate(
+  supabase: SupabaseClient,
+  candidate: Candidata[],
+): Promise<Set<string>> {
+  const userIds = unique(candidate.map((c) => c.userId));
+  const categorie = unique(candidate.map((c) => c.category));
+  const refIds = unique(candidate.map((c) => c.refId));
+  const chiavi = new Set<string>();
+
+  for (let i = 0; i < refIds.length; i += DEDUP_CHUNK) {
+    const rows = must<{ user_id: string; categoria: string; riferimento_id: string }>(
+      await supabase
+        .from("notifiche_inviate")
+        .select("user_id, categoria, riferimento_id")
+        .in("user_id", userIds)
+        .in("categoria", categorie)
+        .in("riferimento_id", refIds.slice(i, i + DEDUP_CHUNK)),
+      "notifiche_inviate",
+    );
+    for (const r of rows) {
+      chiavi.add(dedupKey({ userId: r.user_id, category: r.categoria, refId: r.riferimento_id }));
+    }
+  }
+  return chiavi;
+}
+
+async function invia(
+  supabase: SupabaseClient,
+  candidate: Candidata[],
+  stats: Stats,
+): Promise<void> {
+  if (candidate.length === 0) return;
+
+  const giaInviate = await chiaviGiaInviate(supabase, candidate);
+  const daInviare = pickUnsent(candidate, giaInviate);
+
+  // Righe sorgente da segnare come inviate. Comprende quelle già presenti in
+  // notifiche_inviate: se un giro si è interrotto dopo l'invio, il flag si
+  // sistema al giro dopo.
+  const sorgenti = { note: new Set<string>(), trattamenti: new Set<string>() };
+  for (const c of candidate) {
+    if (c.sorgente && giaInviate.has(dedupKey(c))) sorgenti[c.sorgente.tabella].add(c.sorgente.id);
+  }
+
+  if (daInviare.length > 0) {
+    const pushUsers = unique(daInviare.filter((c) => c.viaPush).map((c) => c.userId));
+    const emailUsers = unique(daInviare.filter((c) => c.viaEmail).map((c) => c.userId));
+    const nessunaRiga: QueryResult = { data: [], error: null };
+    const [subsRes, profiliRes] = await Promise.all([
+      pushUsers.length > 0
+        ? supabase
+          .from("push_subscriptions")
+          .select("user_id, endpoint, p256dh, auth")
+          .in("user_id", pushUsers)
+        : nessunaRiga,
+      emailUsers.length > 0
+        ? supabase.from("profiles").select("id, email").in("id", emailUsers)
+        : nessunaRiga,
+    ]);
+
+    const subsPerUtente = new Map<string, PushSubRow[]>();
+    for (const s of must<PushSubRow>(subsRes, "push_subscriptions")) {
+      subsPerUtente.set(s.user_id, [...(subsPerUtente.get(s.user_id) ?? []), s]);
+    }
+    const emailPerUtente = new Map(
+      must<{ id: string; email: string | null }>(profiliRes, "profiles").map((r) => [r.id, r.email]),
+    );
+
+    const deadEndpoints = new Set<string>();
+    for (const c of daInviare) {
+      let ok = false;
+      if (c.viaPush) {
+        ok = (await sendPush(subsPerUtente.get(c.userId) ?? [], c.push, deadEndpoints, stats)) > 0;
+      }
+      const email = c.viaEmail ? emailPerUtente.get(c.userId) : null;
+      if (email && (await sendEmail(email, c.emailSubject, c.emailBody, stats))) ok = true;
+      if (!ok) continue;
+
+      // Subito dopo l'invio: se il giro si interrompe più avanti, il dedup
+      // evita il doppio invio al giro dopo.
+      const { error } = await supabase.from("notifiche_inviate").upsert(
+        { user_id: c.userId, categoria: c.category, riferimento_id: c.refId },
+        { onConflict: "user_id,categoria,riferimento_id", ignoreDuplicates: true },
       );
-      const nomeDi = (id: string) => animaleNomeMap.get(id) ?? "una gallina";
+      if (error) {
+        stats.errors++;
+        console.error(`notifiche_inviate insert: ${error.message}`);
+      }
+      stats.sent++;
+      stats.perCategoria[c.category] = (stats.perCategoria[c.category] ?? 0) + 1;
+      if (c.sorgente) sorgenti[c.sorgente.tabella].add(c.sorgente.id);
+    }
 
-      for (const s of sospensioniFinite ?? []) {
-        if (tuttoAncoraSospeso) continue;
-        let chi: string;
-        if (s.tutte) {
-          chi = ancoraSospese.size > 0
-            ? `delle tue galline (tranne ${elencoNomi(Array.from(ancoraSospese, nomeDi))})`
-            : "delle tue galline";
-        } else {
-          const libere = ((s.animale_ids ?? []) as string[]).filter(
-            (id) => !ancoraSospese.has(id),
-          );
-          if (libere.length === 0) continue;
-          chi = `di ${elencoNomi(libere.map(nomeDi))}`;
-        }
-        const daOggi = addDaysToDateOnly(s.data_fine, 1) === today;
-        const body = daOggi
-          ? `Da oggi puoi di nuovo mangiare le uova ${chi}. Quelle raccolte durante la sospensione restano da buttare.`
-          : `Le uova ${chi} sono di nuovo commestibili. Quelle raccolte durante la sospensione restano da buttare.`;
-
-        for (const ub of adminBases) {
-          const { push, email } = await dispatchNotifica(supabase, {
-            ...ub,
-            category: "sospensione_uova",
-            riferimentoId: `${s.id}-${s.data_fine}`,
-            push: {
-              title: "✅ Uova di nuovo commestibili",
-              body,
-              url: "/uova/sospensioni",
-              tag: `sosp-${s.id}`,
-            },
-            emailSubject: "✅ Uova di nuovo commestibili · Poliner",
-            emailBody: `${body}\n\nPollaio "${p.nome}".`,
-          });
-          if (push || email) stats.sospensione_uova++;
-        }
+    if (deadEndpoints.size > 0) {
+      const { error } = await supabase
+        .from("push_subscriptions")
+        .delete()
+        .in("endpoint", [...deadEndpoints]);
+      if (error) {
+        stats.errors++;
+        console.error(`push_subscriptions cleanup: ${error.message}`);
       }
     }
   }
 
-  // Pulizia dedup oltre 30 giorni
-  const limit = new Date(now.getTime() - 30 * 86400000).toISOString();
-  await supabase.from("notifiche_inviate").delete().lt("inviata_il", limit);
+  if (sorgenti.note.size > 0) {
+    const { error } = await supabase
+      .from("note")
+      .update({ promemoria_inviato: true })
+      .in("id", [...sorgenti.note]);
+    if (error) {
+      stats.errors++;
+      console.error(`note update: ${error.message}`);
+    }
+  }
+  if (sorgenti.trattamenti.size > 0) {
+    const { error } = await supabase
+      .from("trattamenti")
+      .update({ notifica_inviata: true })
+      .in("id", [...sorgenti.trattamenti]);
+    if (error) {
+      stats.errors++;
+      console.error(`trattamenti update: ${error.message}`);
+    }
+  }
+}
 
-  return new Response(JSON.stringify({ ok: true, pollai: pollai.length, stats }), {
-    headers: { "content-type": "application/json" },
-  });
+// ─── GIRO ───
+async function caricaPollai(
+  supabase: SupabaseClient,
+  now: Date,
+  clock: ItalyClock,
+): Promise<PollaioRow[]> {
+  const promemoria = reminderWindow(now, PROMEMORIA_RECUPERO_ORE);
+  return must<PollaioRow>(
+    await supabase
+      .from("pollai")
+      .select(POLLAI_SELECT)
+      .eq("pollaio_members.ruolo", "admin")
+      .eq("note.archiviata", false)
+      .eq("note.promemoria_inviato", false)
+      .gte("note.promemoria_data", promemoria.from.toISOString())
+      .lte("note.promemoria_data", promemoria.to.toISOString())
+      .eq("log_uscite.data", clock.date),
+    "pollai",
+  );
+}
+
+async function runCron(supabase: SupabaseClient, now: Date, stats: Stats): Promise<void> {
+  const clock = italyClock(now);
+  const pollai = await caricaPollai(supabase, now, clock);
+
+  const adminIds = unique(pollai.flatMap((p) => p.pollaio_members.map((m) => m.user_id)));
+  if (adminIds.length === 0) return;
+
+  const prefs = must<PrefRow>(
+    await supabase
+      .from("preferenze_notifiche")
+      .select("user_id, globale_attivo, push_attivo, email_attivo, categorie, ora_notifiche_meteo")
+      .in("user_id", adminIds),
+    "preferenze_notifiche",
+  );
+  const prefPerUtente = new Map(prefs.map((r) => [r.user_id, r]));
+  const utenti = new Map(adminIds.map((id) => [id, toUserBase(id, prefPerUtente.get(id))]));
+
+  const pollaiConAdmin: PollaioConAdmin[] = pollai
+    .map((p) => ({
+      p,
+      admins: p.pollaio_members
+        .map((m) => utenti.get(m.user_id))
+        .filter((u): u is UserBase => u !== undefined),
+    }))
+    .filter(({ admins }) => admins.length > 0);
+
+  const perPollaio = await Promise.all(
+    pollaiConAdmin.map(async ({ p, admins }) => [
+      ...promemoriaDovuti(p, admins),
+      ...(await meteoDiDomani(p, admins, clock)),
+      ...(await chiusuraPollaio(p, admins, clock)),
+    ]),
+  );
+  const candidate = perPollaio.flat();
+
+  stats.sweep = await prendiTurnoSweep(supabase, now, stats);
+  if (stats.sweep) {
+    candidate.push(...(await sweepOrario(supabase, pollaiConAdmin, now, clock, stats)));
+  }
+
+  await invia(supabase, candidate, stats);
+
+  if (stats.sweep) {
+    // Pulizia dedup oltre 30 giorni: una volta all'ora basta.
+    const limit = new Date(now.getTime() - NOTIFICHE_INVIATE_GIORNI * DAY_MS).toISOString();
+    const { error } = await supabase.from("notifiche_inviate").delete().lt("inviata_il", limit);
+    if (error) {
+      stats.errors++;
+      console.error(`notifiche_inviate cleanup: ${error.message}`);
+    }
+  }
+}
+
+// ── MAIN ───────────────────────────────────────────────
+Deno.serve(async (req: Request) => {
+  // Auth: chiamabile solo con la service-role key nell'header
+  if (!isAuthorized(req)) {
+    console.warn("Unauthorized cron-notifications request", {
+      hasApiKey: !!req.headers.get("apikey"),
+      hasAuthorization: !!req.headers.get("authorization"),
+    });
+    return json({ ok: false, error: "Unauthorized" }, 401);
+  }
+
+  const startedAt = Date.now();
+  const stats: Stats = { sent: 0, perCategoria: {}, sweep: false, failed: 0, errors: 0 };
+  try {
+    await runCron(createClient(SUPABASE_URL, SERVICE_ROLE), new Date(), stats);
+  } catch (error) {
+    stats.errors++;
+    console.error(`cron-notifications failed: ${errorMessage(error)}`);
+  }
+
+  // Una riga di riepilogo per esecuzione.
+  const dettaglio = Object.entries(stats.perCategoria)
+    .map(([categoria, n]) => `${categoria}=${n}`)
+    .join(" ");
+  console.log(
+    `cron-notifications sent=${stats.sent}${dettaglio ? ` (${dettaglio})` : ""}` +
+      ` sweep=${stats.sweep ? "yes" : "no"} failed=${stats.failed}` +
+      ` errors=${stats.errors} ms=${Date.now() - startedAt}`,
+  );
+
+  const ok = stats.errors === 0;
+  return json({ ok, sent: stats.sent }, ok ? 200 : 500);
 });
